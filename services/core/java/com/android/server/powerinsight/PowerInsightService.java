@@ -30,6 +30,11 @@ import android.provider.Settings;
 import android.util.AtomicFile;
 import android.util.Slog;
 import android.util.Xml;
+import android.media.Ringtone;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 
 import com.android.internal.os.IPowerInsightService;
 import com.android.internal.os.PowerInsightFlowSample;
@@ -71,7 +76,15 @@ public class PowerInsightService extends IPowerInsightService.Stub {
     private static final String KEY_RESET_ON_PLUGGED = "power_insight_reset_on_plugged";
     private static final String KEY_RESET_ON_REBOOT = "power_insight_reset_on_reboot";
     private static final String KEY_MONITOR_INTERVAL = "power_insight_monitor_interval";
+    private static final String KEY_BATTERY_ALARM_ENABLED = "power_insight_battery_alarm_enabled";
+    private static final String KEY_BATTERY_LOW_THRESHOLD = "power_insight_battery_low_threshold";
+    private static final String KEY_BATTERY_HIGH_THRESHOLD = "power_insight_battery_high_threshold";
+    private static final String KEY_ALARM_FREQUENCY = "power_insight_alarm_frequency";
+    private static final String KEY_FULL_CHARGE_ALARM_ENABLED = "power_insight_full_charge_alarm_enabled";
+    private static final String KEY_BATTERY_ALARM_SOUND = "power_insight_battery_alarm_sound";
+    private static final String KEY_BATTERY_ALARM_VIBRATE = "power_insight_battery_alarm_vibrate";
     private static final int DEFAULT_MONITOR_INTERVAL = 10000;
+    private static final int STATS_VERSION = 2;
 
     private final Context mContext;
     private final Handler mHandler;
@@ -95,9 +108,29 @@ public class PowerInsightService extends IPowerInsightService.Stub {
     private int mBatteryDrainOn = 0;
     private int mBatteryDrainOff = 0;
     private long mLastScreenToggleTime = 0;
-    private long mInitialDeepSleep = 0;
+    private long mBootDeepSleepAtLastCheck = 0;
+    private long mLastDiskSaveTime = 0;
+
+    // Charging session trackers
+    private long mChargingStartTime = 0;
+    private long mChargingEndTime = 0;
+    private int mChargingStartLevel = -1;
+    private int mChargingEndLevel = -1;
+    private int mChargingStartCapacity = 0;
+    private int mChargingEndCapacity = 0;
+    
+    private long mChargingScreenOnTime = 0;
+    private int mChargingScreenOnLevelCharged = 0;
+    private int mChargingScreenOnMahCharged = 0;
+    
+    private long mChargingScreenOffTime = 0;
+    private int mChargingScreenOffLevelCharged = 0;
+    private int mChargingScreenOffMahCharged = 0;
+    
+    private long mLastChargingScreenToggleTime = 0;
 
     private String mBatteryBasePath;
+    private boolean mCurrentNodeIsMicroAmps = false;
     private String mCycleCountPath;
     private boolean mIsCharging = false;
     private boolean mIsPlugged = false;
@@ -106,6 +139,10 @@ public class PowerInsightService extends IPowerInsightService.Stub {
     private int mMaxCurrent = Integer.MIN_VALUE;
     private long mTotalCurrent = 0;
     private int mSampleCount = 0;
+
+    private int mLastAlarmNotifiedLevel = -1;
+    private long mLastAlarmNotifiedTime = 0;
+    private boolean mFullChargeAlarmTriggered = false;
 
     public PowerInsightService(Context context) {
         mContext = context;
@@ -142,10 +179,32 @@ public class PowerInsightService extends IPowerInsightService.Stub {
             Settings.System.getUriFor(KEY_MONITOR_INTERVAL), false, new SettingsObserver(mHandler));
 
         mLastScreenToggleTime = SystemClock.elapsedRealtime();
-        mInitialDeepSleep = getSystemDeepSleepTimeSafe();
+        mBootDeepSleepAtLastCheck = getSystemDeepSleepTimeSafe();
+        mLastDiskSaveTime = System.currentTimeMillis();
         
         // Defer heavy initialization to avoid blocking system server boot
         mHandler.sendEmptyMessage(MSG_INIT);
+    }
+
+    private void updateScreenTimeDeltas(long now) {
+        long delta = now - mLastScreenToggleTime;
+        if (delta > 0 && !mIsCharging) {
+            if (mPowerManager.isInteractive()) {
+                mScreenOnTime += delta;
+            } else {
+                mScreenOffTime += delta;
+            }
+        }
+        mLastScreenToggleTime = now;
+    }
+
+    private void updateDeepSleepDelta() {
+        long currentBootDeepSleep = getSystemDeepSleepTimeSafe();
+        long deltaDeepSleep = currentBootDeepSleep - mBootDeepSleepAtLastCheck;
+        if (deltaDeepSleep > 0 && !mIsCharging) {
+            mDeepSleepTime += deltaDeepSleep;
+        }
+        mBootDeepSleepAtLastCheck = currentBootDeepSleep;
     }
 
     private void handleBroadcast(Intent intent) {
@@ -159,10 +218,72 @@ public class PowerInsightService extends IPowerInsightService.Stub {
             
             boolean wasPlugged = mIsPlugged;
             mIsPlugged = plugged != 0;
-            mIsCharging = status == BatteryManager.BATTERY_STATUS_CHARGING 
+            boolean isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING 
                         || status == BatteryManager.BATTERY_STATUS_FULL;
 
-            if (mLastBatteryLevel != -1 && level < mLastBatteryLevel && !mIsCharging) {
+            if (isCharging != mIsCharging) {
+                // Flush the screen time delta accumulated under the OLD charging state before transition
+                long delta = now - mLastScreenToggleTime;
+                if (delta > 0 && !mIsCharging) {
+                    if (mPowerManager.isInteractive()) {
+                        mScreenOnTime += delta;
+                    } else {
+                        mScreenOffTime += delta;
+                    }
+                }
+                
+                // Flush deep sleep delta under the OLD charging state before transition
+                updateDeepSleepDelta();
+                
+                if (isCharging) {
+                    mChargingStartTime = System.currentTimeMillis();
+                    mChargingEndTime = 0;
+                    mChargingStartLevel = level;
+                    mChargingEndLevel = level;
+                    mChargingStartCapacity = getCurrentCapacityMah();
+                    mChargingEndCapacity = mChargingStartCapacity;
+                    mChargingScreenOnTime = 0;
+                    mChargingScreenOffTime = 0;
+                    mChargingScreenOnLevelCharged = 0;
+                    mChargingScreenOnMahCharged = 0;
+                    mChargingScreenOffLevelCharged = 0;
+                    mChargingScreenOffMahCharged = 0;
+                    mLastChargingScreenToggleTime = now;
+                } else {
+                    long chgDelta = now - mLastChargingScreenToggleTime;
+                    if (chgDelta > 0) {
+                        if (mPowerManager.isInteractive()) {
+                            mChargingScreenOnTime += chgDelta;
+                        } else {
+                            mChargingScreenOffTime += chgDelta;
+                        }
+                    }
+                    mChargingEndTime = System.currentTimeMillis();
+                    mChargingEndLevel = level;
+                    mChargingEndCapacity = getCurrentCapacityMah();
+                }
+                
+                mLastScreenToggleTime = now;
+                mIsCharging = isCharging;
+            }
+
+            if (mIsCharging) {
+                mChargingEndLevel = level;
+                mChargingEndTime = System.currentTimeMillis();
+                
+                if (mLastBatteryLevel != -1 && level > mLastBatteryLevel) {
+                    int levelDiff = level - mLastBatteryLevel;
+                    int totalCap = getTotalCapacityMah();
+                    int mahDiff = levelDiff * totalCap / 100;
+                    if (mPowerManager.isInteractive()) {
+                        mChargingScreenOnLevelCharged += levelDiff;
+                        mChargingScreenOnMahCharged += mahDiff;
+                    } else {
+                        mChargingScreenOffLevelCharged += levelDiff;
+                        mChargingScreenOffMahCharged += mahDiff;
+                    }
+                }
+            } else if (mLastBatteryLevel != -1 && level < mLastBatteryLevel) {
                 int drain = mLastBatteryLevel - level;
                 if (mPowerManager.isInteractive()) mBatteryDrainOn += drain;
                 else mBatteryDrainOff += drain;
@@ -180,19 +301,64 @@ public class PowerInsightService extends IPowerInsightService.Stub {
                 }
             }
 
+            checkBatteryAlarms(level);
+
             mLastBatteryLevel = level;
             updateRealtimeMetrics(intent);
             if (isNotificationEnabled()) updateNotification();
             
         } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
-            mScreenOffTime += (now - mLastScreenToggleTime);
+            long delta = now - mLastScreenToggleTime;
+            if (delta > 0 && !mIsCharging) {
+                mScreenOffTime += delta;
+            }
+            if (mIsCharging) {
+                long chgDelta = now - mLastChargingScreenToggleTime;
+                if (chgDelta > 0) mChargingScreenOffTime += chgDelta;
+                mLastChargingScreenToggleTime = now;
+            }
             mLastScreenToggleTime = now;
             mLastHistoryUpdate = now;
+            updateDeepSleepDelta();
+            
+            // Resume polling when screen is interactive
+            mHandler.removeMessages(MSG_MONITOR);
+            if (isEnabled()) {
+                mHandler.sendEmptyMessage(MSG_MONITOR);
+            }
         } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
-            mScreenOnTime += (now - mLastScreenToggleTime);
+            long delta = now - mLastScreenToggleTime;
+            if (delta > 0 && !mIsCharging) {
+                mScreenOnTime += delta;
+            }
+            if (mIsCharging) {
+                long chgDelta = now - mLastChargingScreenToggleTime;
+                if (chgDelta > 0) mChargingScreenOnTime += chgDelta;
+                mLastChargingScreenToggleTime = now;
+            }
             mLastScreenToggleTime = now;
             updateHistorySot(now);
+            updateDeepSleepDelta();
+            
+            // Save immediately on screen off and stop background CPU polling
+            saveStats();
+            mHandler.removeMessages(MSG_MONITOR);
         } else if (Intent.ACTION_REBOOT.equals(action) || Intent.ACTION_SHUTDOWN.equals(action)) {
+            updateScreenTimeDeltas(now);
+            updateDeepSleepDelta();
+            if (mIsCharging) {
+                long chgDelta = now - mLastChargingScreenToggleTime;
+                if (chgDelta > 0) {
+                    if (mPowerManager.isInteractive()) {
+                        mChargingScreenOnTime += chgDelta;
+                    } else {
+                        mChargingScreenOffTime += chgDelta;
+                    }
+                }
+                mChargingEndLevel = getBatteryLevelInternal();
+                mChargingEndCapacity = getCurrentCapacityMah();
+                mChargingEndTime = System.currentTimeMillis();
+            }
             saveStats();
         }
     }
@@ -239,9 +405,12 @@ public class PowerInsightService extends IPowerInsightService.Stub {
         long delta = now - mLastScreenToggleTime;
         boolean screenOn = mPowerManager.isInteractive();
         
-        stats.screenOnTime = mScreenOnTime + (screenOn ? delta : 0);
-        stats.screenOffTime = mScreenOffTime + (!screenOn ? delta : 0);
-        stats.deepSleepTime = (getSystemDeepSleepTimeSafe() - mInitialDeepSleep);
+        stats.screenOnTime = mScreenOnTime + (screenOn && !mIsCharging ? delta : 0);
+        stats.screenOffTime = mScreenOffTime + (!screenOn && !mIsCharging ? delta : 0);
+        
+        updateDeepSleepDelta();
+        
+        stats.deepSleepTime = mDeepSleepTime;
         stats.awakeTime = Math.max(0, stats.screenOffTime - stats.deepSleepTime);
         
         stats.batteryDrainScreenOn = mBatteryDrainOn;
@@ -253,9 +422,12 @@ public class PowerInsightService extends IPowerInsightService.Stub {
         stats.idleDrainRate = hoursOff > 0.01f ? mBatteryDrainOff / hoursOff : 0;
 
         // HW metrics
-        stats.currentNow = readIntFromFile(mBatteryBasePath + "/current_now");
-        if (stats.currentNow == 0) stats.currentNow = readIntFromFile("/sys/class/power_supply/bms/current_now");
-        stats.currentNow /= 1000;
+        int rawCurrent = readIntFromFile(mBatteryBasePath + "/current_now");
+        if (rawCurrent == 0) rawCurrent = readIntFromFile("/sys/class/power_supply/bms/current_now");
+        // Drivers disagree on sign (oplus reports charging as negative); follow the
+        // framework convention of positive while charging.
+        int ma = Math.abs(toMilliamps(rawCurrent));
+        stats.currentNow = mIsCharging ? ma : -ma;
 
         stats.voltage = readIntFromFile(mBatteryBasePath + "/voltage_now");
         if (stats.voltage == 0) stats.voltage = readIntFromFile(mBatteryBasePath + "/voltage_avg");
@@ -314,9 +486,47 @@ public class PowerInsightService extends IPowerInsightService.Stub {
         stats.autoResetLevel = getAutoResetLevel();
         stats.isResetOnPlugged = getResetOnPlugged();
         stats.isResetOnReboot = getResetOnReboot();
+        stats.isBatteryAlarmEnabled = isBatteryAlarmEnabled();
+        stats.batteryLowThreshold = getBatteryLowThreshold();
+        stats.batteryHighThreshold = getBatteryHighThreshold();
+        stats.alarmFrequency = getAlarmFrequency();
+        stats.isFullChargeAlarmEnabled = isFullChargeAlarmEnabled();
+        stats.batteryAlarmSound = getBatteryAlarmSound();
+        stats.isBatteryAlarmVibrate = isBatteryAlarmVibrate();
+
+        // Populate charging session details
+        long wallNow = System.currentTimeMillis();
+        long elapsedNow = SystemClock.elapsedRealtime();
+        
+        long chargingDelta = elapsedNow - mLastChargingScreenToggleTime;
+        long curChargingScreenOn = mChargingScreenOnTime + (mIsCharging && screenOn ? chargingDelta : 0);
+        long curChargingScreenOff = mChargingScreenOffTime + (mIsCharging && !screenOn ? chargingDelta : 0);
+        
+        stats.chargingStartTime = mChargingStartTime;
+        stats.chargingEndTime = mChargingEndTime == 0 && mIsCharging ? wallNow : mChargingEndTime;
+        stats.chargingScreenOnTime = curChargingScreenOn;
+        stats.chargingScreenOffTime = curChargingScreenOff;
+        stats.chargingDurationTime = curChargingScreenOn + curChargingScreenOff;
+        
+        stats.chargingScreenOnLevelCharged = mChargingScreenOnLevelCharged;
+        stats.chargingScreenOnMahCharged = mChargingScreenOnMahCharged;
+        stats.chargingScreenOffLevelCharged = mChargingScreenOffLevelCharged;
+        stats.chargingScreenOffMahCharged = mChargingScreenOffMahCharged;
+        
+        stats.chargingLevelCharged = mChargingScreenOnLevelCharged + mChargingScreenOffLevelCharged;
+        stats.chargingMahCharged = mChargingScreenOnMahCharged + mChargingScreenOffMahCharged;
+        
+        float chargingHours = stats.chargingDurationTime / 3600000f;
+        float chargingOnHours = stats.chargingScreenOnTime / 3600000f;
+        float chargingOffHours = stats.chargingScreenOffTime / 3600000f;
+        
+        stats.chargingRatePercentPerHour = chargingHours > 0.01f ? stats.chargingLevelCharged / chargingHours : 0f;
+        stats.chargingScreenOnRatePercentPerHour = chargingOnHours > 0.01f ? stats.chargingScreenOnLevelCharged / chargingOnHours : 0f;
+        stats.chargingScreenOffRatePercentPerHour = chargingOffHours > 0.01f ? stats.chargingScreenOffLevelCharged / chargingOffHours : 0f;
 
         // Analytics
-        int current = stats.currentNow;
+        // Track magnitudes so min/max keep their meaning whatever sign the driver uses.
+        int current = Math.abs(stats.currentNow);
         if (current != 0) {
             if (current < mMinCurrent) mMinCurrent = current;
             if (current > mMaxCurrent) mMaxCurrent = current;
@@ -342,7 +552,7 @@ public class PowerInsightService extends IPowerInsightService.Stub {
     }
 
     private void monitor() {
-        if (!isEnabled()) return;
+        if (!isEnabled() || !mPowerManager.isInteractive()) return;
         
         long wallNow = System.currentTimeMillis();
         if (wallNow - mLastFlowSampleTime >= FLOW_SAMPLE_INTERVAL_MS) {
@@ -350,7 +560,12 @@ public class PowerInsightService extends IPowerInsightService.Stub {
             addFlowSample(new PowerInsightFlowSample(wallNow, mCurrentStats.currentNow, mIsCharging));
             mLastFlowSampleTime = wallNow;
             updateHistoryBuckets(wallNow);
-            saveStats();
+            
+            // Save to disk periodically
+            if (wallNow - mLastDiskSaveTime >= 5 * 60 * 1000) {
+                saveStats();
+                mLastDiskSaveTime = wallNow;
+            }
         }
 
         if (isNotificationEnabled()) updateNotification();
@@ -508,13 +723,106 @@ public class PowerInsightService extends IPowerInsightService.Stub {
         return Math.max(0, SystemClock.elapsedRealtime() - SystemClock.uptimeMillis());
     }
 
+    private void checkBatteryAlarms(int level) {
+        if (level == 100 && isFullChargeAlarmEnabled() && !mFullChargeAlarmTriggered) {
+            sendAlarmNotification("Battery fully charged", "Your device is 100% charged");
+            mFullChargeAlarmTriggered = true;
+            return;
+        } else if (level < 100) {
+            mFullChargeAlarmTriggered = false;
+        }
+
+        if (!isBatteryAlarmEnabled()) return;
+
+        int low = getBatteryLowThreshold();
+        int high = getBatteryHighThreshold();
+        boolean isThresholdHit = level <= low || level >= high;
+
+        if (!isThresholdHit) {
+            mLastAlarmNotifiedLevel = -1;
+            return;
+        }
+
+        int freq = getAlarmFrequency();
+        long now = SystemClock.elapsedRealtime();
+
+        boolean shouldNotify = false;
+        switch (freq) {
+            case 0: // Only once
+                if (mLastAlarmNotifiedLevel == -1) shouldNotify = true;
+                break;
+            case 1: // Every 1% change
+                if (level != mLastAlarmNotifiedLevel) shouldNotify = true;
+                break;
+            case 2: // Every 5% change
+                if (mLastAlarmNotifiedLevel == -1 || Math.abs(level - mLastAlarmNotifiedLevel) >= 5) shouldNotify = true;
+                break;
+            case 3: // Every 10% change
+                if (mLastAlarmNotifiedLevel == -1 || Math.abs(level - mLastAlarmNotifiedLevel) >= 10) shouldNotify = true;
+                break;
+            case 4: // Every 5 minutes
+                if (now - mLastAlarmNotifiedTime >= 5 * 60 * 1000) shouldNotify = true;
+                break;
+        }
+
+        if (shouldNotify) {
+            String title = level <= low ? "Low Battery Alarm" : "Battery Level Alert";
+            String text = "Battery reached " + level + "%";
+            sendAlarmNotification(title, text);
+            mLastAlarmNotifiedLevel = level;
+            mLastAlarmNotifiedTime = now;
+        }
+    }
+
+    private void sendAlarmNotification(String title, String text) {
+        NotificationManager nm = getNotificationManager();
+        if (nm == null) return;
+        ensureNotificationReady(nm);
+
+        Notification.Builder builder = new Notification.Builder(mContext, NOTIF_CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setSmallIcon(com.android.internal.R.drawable.ic_lock_idle_low_battery)
+            .setAutoCancel(true)
+            .setPriority(Notification.PRIORITY_HIGH)
+            .setDefaults(Notification.DEFAULT_ALL);
+
+        nm.notify(NOTIF_ID + 1, builder.build());
+
+        // Custom Sound
+        String soundUri = getBatteryAlarmSound();
+        if (soundUri != null && !soundUri.isEmpty()) {
+            try {
+                Uri uri = Uri.parse(soundUri);
+                Ringtone r = RingtoneManager.getRingtone(mContext, uri);
+                if (r != null) {
+                    r.play();
+                }
+            } catch (Exception e) {
+                Slog.e(TAG, "Failed to play alarm sound", e);
+            }
+        }
+
+        // Custom Vibration
+        if (isBatteryAlarmVibrate()) {
+            Vibrator v = mContext.getSystemService(Vibrator.class);
+            if (v != null && v.hasVibrator()) {
+                long[] pattern = {0, 500, 200, 500, 200, 500}; // Long triple buzz
+                v.vibrate(VibrationEffect.createWaveform(pattern, -1));
+            }
+        }
+    }
+
     // AIDL Implementation
     @Override public boolean isEnabled() { return Settings.System.getInt(mContext.getContentResolver(), KEY_ENABLED, 0) != 0; }
     @Override public void setEnabled(boolean enabled) { 
         Slog.i(TAG, "setEnabled: " + enabled);
         Settings.System.putInt(mContext.getContentResolver(), KEY_ENABLED, enabled ? 1 : 0);
-        if (enabled) { mHandler.sendEmptyMessage(MSG_MONITOR); }
-        else {
+        if (enabled) { 
+            if (mPowerManager.isInteractive()) {
+                mHandler.sendEmptyMessage(MSG_MONITOR); 
+            }
+        } else {
             mHandler.removeMessages(MSG_MONITOR);
             NotificationManager nm = getNotificationManager();
             if (nm != null) nm.cancel(NOTIF_ID);
@@ -534,13 +842,31 @@ public class PowerInsightService extends IPowerInsightService.Stub {
     @Override public void setAutoResetLevelEnabled(boolean enabled) { Settings.System.putInt(mContext.getContentResolver(), KEY_AUTO_RESET_LEVEL_ENABLED, enabled ? 1 : 0); }
     @Override public void setResetOnPlugged(boolean enabled) { Settings.System.putInt(mContext.getContentResolver(), KEY_RESET_ON_PLUGGED, enabled ? 1 : 0); }
     @Override public void setResetOnReboot(boolean enabled) { Settings.System.putInt(mContext.getContentResolver(), KEY_RESET_ON_REBOOT, enabled ? 1 : 0); }
-
+ 
     @Override public int getMonitorInterval() { return Settings.System.getInt(mContext.getContentResolver(), KEY_MONITOR_INTERVAL, DEFAULT_MONITOR_INTERVAL); }
     @Override public void setMonitorInterval(int intervalMs) { 
         Settings.System.putInt(mContext.getContentResolver(), KEY_MONITOR_INTERVAL, intervalMs);
         mHandler.removeMessages(MSG_MONITOR);
-        if (isEnabled()) mHandler.sendEmptyMessage(MSG_MONITOR);
+        if (isEnabled() && mPowerManager.isInteractive()) {
+            mHandler.sendEmptyMessage(MSG_MONITOR);
+        }
     }
+
+    @Override public void setBatteryAlarmEnabled(boolean enabled) { Settings.System.putInt(mContext.getContentResolver(), KEY_BATTERY_ALARM_ENABLED, enabled ? 1 : 0); }
+    @Override public void setBatteryLowThreshold(int threshold) { Settings.System.putInt(mContext.getContentResolver(), KEY_BATTERY_LOW_THRESHOLD, threshold); }
+    @Override public void setBatteryHighThreshold(int threshold) { Settings.System.putInt(mContext.getContentResolver(), KEY_BATTERY_HIGH_THRESHOLD, threshold); }
+    @Override public void setAlarmFrequency(int frequency) { Settings.System.putInt(mContext.getContentResolver(), KEY_ALARM_FREQUENCY, frequency); }
+    @Override public void setFullChargeAlarmEnabled(boolean enabled) { Settings.System.putInt(mContext.getContentResolver(), KEY_FULL_CHARGE_ALARM_ENABLED, enabled ? 1 : 0); }
+    @Override public void setBatteryAlarmSound(String uri) { Settings.System.putString(mContext.getContentResolver(), KEY_BATTERY_ALARM_SOUND, uri); }
+    @Override public void setBatteryAlarmVibrate(boolean enabled) { Settings.System.putInt(mContext.getContentResolver(), KEY_BATTERY_ALARM_VIBRATE, enabled ? 1 : 0); }
+
+    private boolean isBatteryAlarmEnabled() { return Settings.System.getInt(mContext.getContentResolver(), KEY_BATTERY_ALARM_ENABLED, 0) != 0; }
+    private int getBatteryLowThreshold() { return Settings.System.getInt(mContext.getContentResolver(), KEY_BATTERY_LOW_THRESHOLD, 20); }
+    private int getBatteryHighThreshold() { return Settings.System.getInt(mContext.getContentResolver(), KEY_BATTERY_HIGH_THRESHOLD, 80); }
+    private int getAlarmFrequency() { return Settings.System.getInt(mContext.getContentResolver(), KEY_ALARM_FREQUENCY, 0); }
+    private boolean isFullChargeAlarmEnabled() { return Settings.System.getInt(mContext.getContentResolver(), KEY_FULL_CHARGE_ALARM_ENABLED, 0) != 0; }
+    private String getBatteryAlarmSound() { return Settings.System.getString(mContext.getContentResolver(), KEY_BATTERY_ALARM_SOUND); }
+    private boolean isBatteryAlarmVibrate() { return Settings.System.getInt(mContext.getContentResolver(), KEY_BATTERY_ALARM_VIBRATE, 0) != 0; }
 
     @Override
     public PowerInsightFlowSample[] getCurrentFlow(int minutes) {
@@ -580,12 +906,23 @@ public class PowerInsightService extends IPowerInsightService.Stub {
                 String packageName = packages[0];
                 if (packageName == null || packageName.startsWith("android.") || "android".equals(packageName)) continue;
 
+                double powerMah = c.getConsumedPower();
+                long fgTime = c.getTimeInProcessStateMs(UidBatteryConsumer.PROCESS_STATE_FOREGROUND)
+                            + c.getTimeInProcessStateMs(UidBatteryConsumer.PROCESS_STATE_FOREGROUND_SERVICE);
+                long bgTime = c.getTimeInProcessStateMs(UidBatteryConsumer.PROCESS_STATE_BACKGROUND)
+                            + c.getTimeInProcessStateMs(UidBatteryConsumer.PROCESS_STATE_CACHED);
+
+                // Ignore ghost entries
+                if (powerMah < 0.01 && fgTime <= 0 && bgTime <= 0) {
+                    continue;
+                }
+
                 PowerInsightAppUsage app = new PowerInsightAppUsage();
                 app.uid = uid;
                 app.packageName = packageName;
-                app.consumedPowerMah = c.getConsumedPower();
-                app.foregroundTimeMs = c.getTimeInStateMs(UidBatteryConsumer.STATE_FOREGROUND);
-                app.backgroundTimeMs = c.getTimeInStateMs(UidBatteryConsumer.STATE_BACKGROUND);
+                app.consumedPowerMah = powerMah;
+                app.foregroundTimeMs = fgTime;
+                app.backgroundTimeMs = bgTime;
 
                 try {
                     ApplicationInfo info = pm.getApplicationInfo(packageName, 0);
@@ -617,34 +954,115 @@ public class PowerInsightService extends IPowerInsightService.Stub {
         mScreenOnTime = 0; mScreenOffTime = 0; mDeepSleepTime = 0;
         mBatteryDrainOn = 0; mBatteryDrainOff = 0;
         mLastScreenToggleTime = now;
-        mInitialDeepSleep = getSystemDeepSleepTimeSafe();
+        mBootDeepSleepAtLastCheck = getSystemDeepSleepTimeSafe();
         mLastHistoryUpdate = now;
+        
+        mChargingStartTime = 0;
+        mChargingEndTime = 0;
+        mChargingStartLevel = -1;
+        mChargingEndLevel = -1;
+        mChargingStartCapacity = 0;
+        mChargingEndCapacity = 0;
+        mChargingScreenOnTime = 0;
+        mChargingScreenOnLevelCharged = 0;
+        mChargingScreenOnMahCharged = 0;
+        mChargingScreenOffTime = 0;
+        mChargingScreenOffLevelCharged = 0;
+        mChargingScreenOffMahCharged = 0;
+        mLastChargingScreenToggleTime = now;
+
         mFlowSamples.clear();
         mHistoryBuckets.clear();
         mMinCurrent = Integer.MAX_VALUE;
         mMaxCurrent = Integer.MIN_VALUE;
         mTotalCurrent = 0;
         mSampleCount = 0;
+        mLastDiskSaveTime = System.currentTimeMillis();
         saveStats();
         if (isNotificationEnabled()) updateNotification();
     }
 
+    /**
+     * current_now is specified in uA, but some charger drivers (e.g. oplus_chg v2)
+     * export the raw gauge value in mA. No phone battery delivers 20 A, so a
+     * reading above that must be uA; once seen, keep treating the node as uA so
+     * small currents near full charge are not misread. Sign is left to the caller.
+     */
+    private int toMilliamps(int raw) {
+        if (Math.abs(raw) > 20000) mCurrentNodeIsMicroAmps = true;
+        return mCurrentNodeIsMicroAmps ? raw / 1000 : raw;
+    }
+
+    private int getCurrentCapacityMah() {
+        int chargeCounter = readIntFromFile(mBatteryBasePath + "/charge_counter");
+        if (chargeCounter == 0) chargeCounter = readIntFromFile(mBatteryBasePath + "/charge_now");
+        if (chargeCounter == 0) chargeCounter = readIntFromFile("/sys/class/power_supply/bms/charge_counter");
+        if (chargeCounter > 20000) chargeCounter /= 1000;
+        if (chargeCounter <= 0) {
+            int level = getBatteryLevelInternal();
+            int total = getTotalCapacityMah();
+            return level * total / 100;
+        }
+        return chargeCounter;
+    }
+
+    private int getTotalCapacityMah() {
+        int chargeDesign = readIntFromFile(mBatteryBasePath + "/charge_full_design");
+        if (chargeDesign == 0) chargeDesign = readIntFromFile("/sys/class/power_supply/bms/charge_full_design");
+        if (chargeDesign > 20000) chargeDesign /= 1000;
+        if (chargeDesign > 0) return chargeDesign;
+
+        int capacityFull = readIntFromFile(mBatteryBasePath + "/capacity_full");
+        if (capacityFull == 0) capacityFull = readIntFromFile("/sys/class/power_supply/bms/capacity_full");
+        if (capacityFull > 20000) capacityFull /= 1000;
+        if (capacityFull > 0) return capacityFull;
+
+        return 5000;
+    }
+
+    private int getBatteryLevelInternal() {
+        Intent batteryStatus = mContext.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (batteryStatus != null) {
+            return batteryStatus.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        }
+        return mLastBatteryLevel != -1 ? mLastBatteryLevel : 100;
+    }
+
     private void loadStats() {
+        mLastDiskSaveTime = System.currentTimeMillis();
         File file = mAtomicFile.getBaseFile();
         if (!file.exists()) return;
         try (FileInputStream fis = mAtomicFile.openRead()) {
             XmlPullParser parser = Xml.newPullParser();
             parser.setInput(fis, StandardCharsets.UTF_8.name());
             int type;
+            boolean legacyFlow = false;
             while ((type = parser.next()) != XmlPullParser.END_DOCUMENT) {
                 if (type == XmlPullParser.START_TAG) {
                     String tag = parser.getName();
-                    if ("current-stats".equals(tag)) {
+                    if ("power-insight-stats".equals(tag)) {
+                        // Flow samples before v2 were stored at 1/1000 scale on mA nodes.
+                        legacyFlow = parseIntAttr(parser, "v", 1) < STATS_VERSION;
+                    } else if ("current-stats".equals(tag)) {
                         mScreenOnTime = parseLongAttr(parser, "sot", 0L);
                         mScreenOffTime = parseLongAttr(parser, "soft", 0L);
                         mBatteryDrainOn = parseIntAttr(parser, "don", 0);
                         mBatteryDrainOff = parseIntAttr(parser, "doff", 0);
-                    } else if ("flow-sample".equals(tag)) {
+                        mDeepSleepTime = parseLongAttr(parser, "deep_sleep", 0L);
+                    } else if ("charging-stats".equals(tag)) {
+                        mChargingStartTime = parseLongAttr(parser, "start_time", 0L);
+                        mChargingEndTime = parseLongAttr(parser, "end_time", 0L);
+                        mChargingStartLevel = parseIntAttr(parser, "start_level", -1);
+                        mChargingEndLevel = parseIntAttr(parser, "end_level", -1);
+                        mChargingStartCapacity = parseIntAttr(parser, "start_cap", 0);
+                        mChargingEndCapacity = parseIntAttr(parser, "end_cap", 0);
+                        mChargingScreenOnTime = parseLongAttr(parser, "sot", 0L);
+                        mChargingScreenOnLevelCharged = parseIntAttr(parser, "son_lvl", 0);
+                        mChargingScreenOnMahCharged = parseIntAttr(parser, "son_mah", 0);
+                        mChargingScreenOffTime = parseLongAttr(parser, "soft", 0L);
+                        mChargingScreenOffLevelCharged = parseIntAttr(parser, "soff_lvl", 0);
+                        mChargingScreenOffMahCharged = parseIntAttr(parser, "soff_mah", 0);
+                    } else if ("flow-sample".equals(tag) && !legacyFlow) {
                         addFlowSample(new PowerInsightFlowSample(
                                 parseLongAttr(parser, "t", 0L),
                                 parseIntAttr(parser, "c", 0),
@@ -694,12 +1112,29 @@ public class PowerInsightService extends IPowerInsightService.Stub {
             s.setOutput(fos, StandardCharsets.UTF_8.name());
             s.startDocument(null, true);
             s.startTag(null, "power-insight-stats");
+            s.attribute(null, "v", String.valueOf(STATS_VERSION));
             s.startTag(null, "current-stats");
             s.attribute(null, "sot", String.valueOf(mScreenOnTime));
             s.attribute(null, "soft", String.valueOf(mScreenOffTime));
             s.attribute(null, "don", String.valueOf(mBatteryDrainOn));
             s.attribute(null, "doff", String.valueOf(mBatteryDrainOff));
+            s.attribute(null, "deep_sleep", String.valueOf(mDeepSleepTime));
             s.endTag(null, "current-stats");
+
+            s.startTag(null, "charging-stats");
+            s.attribute(null, "start_time", String.valueOf(mChargingStartTime));
+            s.attribute(null, "end_time", String.valueOf(mChargingEndTime));
+            s.attribute(null, "start_level", String.valueOf(mChargingStartLevel));
+            s.attribute(null, "end_level", String.valueOf(mChargingEndLevel));
+            s.attribute(null, "start_cap", String.valueOf(mChargingStartCapacity));
+            s.attribute(null, "end_cap", String.valueOf(mChargingEndCapacity));
+            s.attribute(null, "sot", String.valueOf(mChargingScreenOnTime));
+            s.attribute(null, "son_lvl", String.valueOf(mChargingScreenOnLevelCharged));
+            s.attribute(null, "son_mah", String.valueOf(mChargingScreenOnMahCharged));
+            s.attribute(null, "soft", String.valueOf(mChargingScreenOffTime));
+            s.attribute(null, "soff_lvl", String.valueOf(mChargingScreenOffLevelCharged));
+            s.attribute(null, "soff_mah", String.valueOf(mChargingScreenOffMahCharged));
+            s.endTag(null, "charging-stats");
             synchronized (mFlowSamples) {
                 for (PowerInsightFlowSample f : mFlowSamples) {
                     s.startTag(null, "flow-sample");
@@ -741,7 +1176,7 @@ public class PowerInsightService extends IPowerInsightService.Stub {
                     if (getResetOnReboot()) {
                         resetStatsInternal("Reboot reset");
                     }
-                    if (isEnabled()) {
+                    if (isEnabled() && mPowerManager.isInteractive()) {
                         sendEmptyMessage(MSG_MONITOR);
                     }
                     Slog.i(TAG, "PowerInsight init done. enabled=" + isEnabled() + " notif=" + isNotificationEnabled());
@@ -753,8 +1188,11 @@ public class PowerInsightService extends IPowerInsightService.Stub {
     private class SettingsObserver extends ContentObserver {
         public SettingsObserver(Handler h) { super(h); }
         @Override public void onChange(boolean selfChange) {
-            if (isEnabled()) { if (!mHandler.hasMessages(MSG_MONITOR)) mHandler.sendEmptyMessage(MSG_MONITOR); }
-            else {
+            if (isEnabled()) { 
+                if (mPowerManager.isInteractive() && !mHandler.hasMessages(MSG_MONITOR)) {
+                    mHandler.sendEmptyMessage(MSG_MONITOR); 
+                }
+            } else {
                 mHandler.removeMessages(MSG_MONITOR);
                 NotificationManager nm = getNotificationManager();
                 if (nm != null) nm.cancel(NOTIF_ID);
