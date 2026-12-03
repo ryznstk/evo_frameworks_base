@@ -110,4 +110,7 @@
 
     <!-- Cycle through ringer modes -->
     <java-symbol type="string" name="volume_dialog_ringer_guidance_normal" />
+
+     <!-- PowerInsight -->
+   <java-symbol type="drawable" name="ic_power_insight_notify" />
 </resources>
